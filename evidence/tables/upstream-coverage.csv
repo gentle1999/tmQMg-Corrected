@@ -1,0 +1,9 @@
+metric,count
+retained,71904
+pairs,71667
+missing,237
+unreadable,0
+different_ligand_inventory,0
+flagged,4842
+ligand_edits,4829
+metal_pairs,71667

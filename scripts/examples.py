@@ -1,461 +1,326 @@
-"""Render paired Lewis graphs on the released 3D conformer with rdkit-dof."""
+"""Compare upstream and reference annotations in 3D case studies and compact 2D examples."""
 
+import argparse
 import csv
-import io
 import json
+import math
 import xml.etree.ElementTree as ET
+from collections import Counter, defaultdict
+from itertools import islice
+from pathlib import Path
 
-import networkx as nx
-import numpy as np
 from rdkit import Chem
-from rdkit_dof import DofDrawSettings, MolsToDofSvgAnimation, MolToDofImage
+from rdkit.Chem import rdDepictor
+from rdkit.Chem.Draw import rdMolDraw2D
 
-from dataset import ROOT, explicit_h_parser
+from case_studies import CASES, render_cases
+from dataset import ROOT, TM, explicit_h_parser
+from ligand_edits import heavy_skeleton
+from upstream_issues import electrons, formula
 
-EXAMPLES = {
-    "ABEVAG": (
-        "Graph and XYZ hydrogen counts",
-        "5 × CH₃–CH₂–NH · 30 H in total",
-        "5 × CH₃–C≡N · 15 H, matching XYZ",
-        (34, -113, -175),
-    ),
-    "DEFWIY": (
-        "C–C bonds in the two alkynyl ligands",
-        "2 × C–C · donor carbons −3",
-        "2 × C≡C · donor carbons −1",
-        (0, 25, 4),
-    ),
-    "SAZFEF": (
-        "Ligand bond orders and Ni formal charge",
-        "Two C=S bonds, central C–C, Ni(0)",
-        "Two C–S⁻ bonds, central C=C, Ni(+2)",
-        (-113, 180, 180),
-    ),
-    "RAWVAN": (
-        "Connectivity of the perchlorate counterion",
-        "One Cl–O bond · Ag(+7)",
-        "Four Cl–O bonds · Ag(+1)",
-        (-50, 20, 0),
-    ),
-    "JEGLOA": (
-        "Methyl groups bonded to selenium",
-        "One methyl group detached from Se",
-        "Both methyl groups bonded to Se",
-        (-133, 60, 143),
-    ),
-    "ERULUB": (
-        "Two oxygen labels shift the total charge by two",
-        "Two S=O bonds · charge +2 · 300 electrons",
-        "Two S–O⁻ bonds · charge 0 · 302 electrons",
-        (-116, 10, 0),
-    ),
-    "CUDBOU": (
-        "Alternating charges around a six-membered carbon ring",
-        "C10⁻, C12⁺, C14⁻, C16⁺",
-        "Four neutral C atoms · alternating bonds",
-        (-178, 3, 0),
-    ),
+LABELS = {
+    "bond_order": "Intraligand bond order",
+    "connectivity": "Ligand or counterion connectivity",
+    "electronic_state": "Charge or electron count",
+    "composition": "Atomic composition",
+    "alternating_charges": "Alternating charges in a conjugated system",
 }
-# One-based XYZ indices for the labeled insets.
-DETAIL_SITES = {
-    "CUDBOU": ("Ring detail", (7, 8, 10, 12, 14, 16)),
-    "ERULUB": ("S and the two O atoms", (2, 3, 4)),
-    "DEFWIY": ("Au–alkynyl detail", (14, 13, 1, 38, 39)),
-}
-SETTINGS = DofDrawSettings(
-    env_file=None, min_alpha=0.58, atom_colors={1: (0.30, 0.35, 0.39)}
-)
 SVG = "http://www.w3.org/2000/svg"
 ET.register_namespace("", SVG)
 
 
-def element(name, **attrs):
-    return ET.Element(f"{{{SVG}}}{name}", {k: str(v) for k, v in attrs.items()})
+def read_issues(root):
+    issues = {}
+    with (root / "evidence/tables/upstream-issue-types.csv").open() as stream:
+        rows = csv.DictReader(stream)
+        if set(rows.fieldnames or ()) != {"id", *LABELS}:
+            raise ValueError("Unexpected issue categories")
+        for row in rows:
+            case = row["id"]
+            labels = {key: row[key] for key in LABELS if row[key]}
+            if not labels or case in issues:
+                raise ValueError(f"{case}: empty or duplicated issue record")
+            issues[case] = labels
+    return issues
 
 
-def label(x, y, value, size, weight="normal", color="#1f3645"):
-    obj = element("text", x=x, y=y, fill=color)
-    obj.set(
-        "font-family",
-        "DejaVu Sans, Arial, sans-serif",
-    )
-    obj.set("font-size", str(size))
-    obj.set("font-weight", weight)
-    obj.text = value
-    return obj
+def candidates(root, manifest, issues):
+    """Rank compact examples, preferring those with a single annotated difference."""
+    retained = set()
+    studies = {}
+    choices: dict[str, list[tuple]] = defaultdict(list)
+    for part in manifest["parts"]:
+        with (
+            (root / part["metadata"]).open() as meta,
+            (root / part["xyz"]).open() as xyz,
+        ):
+            for line in meta:
+                row = json.loads(line)
+                case = row["id"]
+                n = int(next(xyz))
+                if next(xyz).split()[0] != f"id={case}":
+                    raise ValueError(f"{case}: XYZ and metadata out of order")
+                coords = list(islice(xyz, n))
+                if row["benchmark"] != (row["status"] == "retained"):
+                    raise ValueError(f"{case}: status and benchmark disagree")
+                if not row["benchmark"]:
+                    continue
+                if case in retained:
+                    raise ValueError(f"{case}: duplicated retained ID")
+                retained.add(case)
+                if case not in issues:
+                    continue
+                if case in CASES:
+                    studies[case] = (row, coords)
+                    continue
+                for key in issues[case]:
+                    group = choices[key]
+                    group.append((len(issues[case]), n, case, row, coords))
+                    group.sort(key=lambda item: item[:3])
+                    if len(group) > 12:
+                        group.pop()
+    if len(retained) != manifest["targets"] or issues.keys() - retained:
+        raise ValueError("Issue table or manifest disagrees with the retained IDs")
+
+    shortlist = {key: [item[2] for item in items] for key, items in choices.items()}
+    records = {
+        case: (row, coords)
+        for items in choices.values()
+        for _, _, case, row, coords in items
+    }
+    records.update(studies)
+    wanted = set(records)
+    selected = {}
+    for part in manifest["parts"]:
+        if not wanted:
+            break
+        with (root / part["sdf"]).open("rb") as stream:
+            for mol in Chem.ForwardSDMolSupplier(
+                stream, sanitize=False, removeHs=False
+            ):
+                if mol is None:
+                    raise ValueError(f"Unreadable SDF in {part['sdf']}")
+                case = mol.GetProp("CASE_ID")
+                if case in wanted:
+                    selected[case] = (*records[case], mol)
+                    wanted.remove(case)
+    if wanted:
+        raise ValueError(f"Missing retained SDF for {sorted(wanted)}")
+    return shortlist, selected
 
 
-def skeleton(mol):
-    graph: nx.Graph[int] = nx.Graph()
-    for a in mol.GetAtoms():
-        graph.add_node(a.GetIdx(), element=a.GetAtomicNum())
-    for b in mol.GetBonds():
-        graph.add_edge(b.GetBeginAtomIdx(), b.GetEndAtomIdx())
-    return graph
+def drawing_copy(mol):
+    """Keep hydrogens on the parent labels and preserve charged hydrides."""
+    mol.UpdatePropertyCache(strict=False)
+    params = Chem.RemoveHsParameters()
+    params.updateExplicitCount = True  # type: ignore[assignment]
+    params.removeHydrides = False  # type: ignore[assignment]
+    copy = Chem.RemoveHs(mol, params, sanitize=False)
+    copy.UpdatePropertyCache(strict=False)
+    Chem.RemoveStereochemistry(copy)
+    rdDepictor.Compute2DCoords(copy)
+    return copy
 
 
-def read_examples():
-    cases = {}
-    for part in json.loads((ROOT / "manifest.json").read_text())["parts"]:
-        if not any(part["first"] <= case <= part["last"] for case in EXAMPLES):
-            continue
-        with (ROOT / part["metadata"]).open("rb") as stream:
-            records = {
-                d["id"]: d
-                for line in stream
-                if (d := json.loads(line))["id"] in EXAMPLES
-            }
-        if not records:
-            continue
-        with (ROOT / part["sdf"]).open("rb") as stream:
-            for record in stream:
-                name = record.strip().decode()
-                if name in records:
-                    block = [record]
-                    for line in stream:
-                        block.append(line)
-                        if line == b"$$$$\n":
-                            break
-                    mol = next(
-                        Chem.ForwardSDMolSupplier(
-                            io.BytesIO(b"".join(block)), sanitize=False, removeHs=False
-                        )
-                    )
-                    cases[name] = records[name], mol
-    if cases.keys() != EXAMPLES.keys():
-        raise ValueError("Missing example")
-    return cases
+def correspondence(upstream, selected):
+    """Use one illustrative correspondence only for identical heavy-atom skeletons."""
+    a, left = heavy_skeleton(upstream, include_metals=True)
+    b, right = heavy_skeleton(selected, include_metals=True)
+    if len(left) != len(right) or a.GetNumBonds() != b.GetNumBonds():
+        return {}
+    matches = a.GetSubstructMatches(b, uniquify=False, maxMatches=128)
+    if not matches:
+        return {}
 
-
-def order(mol, i, j):
-    bond = mol.GetBondBetweenAtoms(i, j)
-    return bond.GetBondTypeAsDouble() if bond else 0
-
-
-def highlight_site(case, pair, before, after):
-    return {
-        "ABEVAG": pair == ["C", "N"] and (before, after) == (1, 3),
-        "DEFWIY": pair == ["C", "C"] and (before, after) == (1, 3),
-        "SAZFEF": pair in (["C", "S"], ["C", "C"]) and {before, after} == {1, 2},
-        "JEGLOA": pair == ["C", "Se"] and (before, after) == (0, 1),
-        "RAWVAN": pair == ["Cl", "O"],
-        "ERULUB": pair == ["O", "S"] and (before, after) == (2, 1),
-        "CUDBOU": False,  # Select the charged ring atoms below.
-    }[case]
-
-
-def align(case, old, new):
-    before, after = skeleton(old), skeleton(new)
-    if case == "JEGLOA":
-        after.remove_edge(
-            *next(
-                (i, j)
-                for i, j in after.edges
-                if {
-                    new.GetAtomWithIdx(i).GetSymbol(),
-                    new.GetAtomWithIdx(j).GetSymbol(),
-                }
-                == {"C", "Se"}
-            )
+    def differences(match):
+        return sum(
+            upstream.GetBondBetweenAtoms(
+                left[match[edge.GetBeginAtomIdx()]], left[match[edge.GetEndAtomIdx()]]
+            ).GetBondType()
+            != selected.GetBondBetweenAtoms(
+                right[edge.GetBeginAtomIdx()], right[edge.GetEndAtomIdx()]
+            ).GetBondType()
+            for edge in b.GetBonds()
         )
-    if case == "RAWVAN":
-        # Upstream [O-]Cl retains one terminal oxygen of unknown XYZ identity.
-        # Use the lowest-index terminal O as one reproducible correspondence.
-        cl = next(a.GetIdx() for a in new.GetAtoms() if a.GetSymbol() == "Cl")
-        neighbors = list(after[cl])
-        retained = min(i for i in neighbors if after.degree(i) == 1)
-        after.remove_edges_from((cl, i) for i in neighbors if i != retained)
-    matcher = nx.isomorphism.GraphMatcher(after, before, node_match=lambda a, b: a == b)
-    mapping = min(
-        matcher.isomorphisms_iter(),
-        key=lambda m: sum(
-            order(old, m[i], m[j]) != order(new, i, j) for i, j in after.edges
-        ),
-    )
-    positions = new.GetConformer()
-    if not positions.Is3D():
-        raise ValueError(f"{case}: expected released 3D coordinates")
-    conf = Chem.Conformer(old.GetNumAtoms())
-    conf.Set3D(True)
-    for i, j in mapping.items():
-        conf.SetAtomPosition(j, positions.GetAtomPosition(i))
-    old.RemoveAllConformers()
-    old.AddConformer(conf)
+
+    match = min(matches, key=differences)
+    mapping = {right[i]: left[j] for i, j in enumerate(match)}
+    if len(mapping) == upstream.GetNumAtoms() == selected.GetNumAtoms():
+        for i, j in mapping.items():
+            upstream.GetConformer().SetAtomPosition(
+                j, selected.GetConformer().GetAtomPosition(i)
+            )
     return mapping
 
 
-def hydrogen_neighbors(atom):
-    return [a.GetIdx() for a in atom.GetNeighbors() if a.GetAtomicNum() == 1]
-
-
-def upstream_on_xyz(old, new, target, mapping):
-    # Materialize only hydrogen sites present in the source XYZ. Excess SMILES
-    # valence stays on the parent atom and never receives a position.
-    hydrogens_by_parent = {}
-    for i, j in mapping.items():
-        xyz_idx = new.GetAtomWithIdx(i).GetIntProp("xyz_index") - 1
-        actual_h = hydrogen_neighbors(target.GetAtomWithIdx(xyz_idx))
-        if actual_h:
-            hydrogens_by_parent[j] = actual_h
-    mol = Chem.RWMol(
-        Chem.AddHs(old, onlyOnAtoms=list(hydrogens_by_parent), addCoords=False)
+def changed_bonds(row, coords, old, new, mapping):
+    """Compare mapped nonmetal integer bonds with the selected single point."""
+    cohort = row["wbo_analysis"]["cohort"]
+    run: dict = next(
+        (g for g in row["gxtb"] if g["cohort"] == cohort), {"wbo_pairs": []}
     )
-    conf = mol.GetConformer()
-    xyz = target.GetConformer()
-    excess = []
-    for j, xyz_neighbors in hydrogens_by_parent.items():
-        added_h = hydrogen_neighbors(mol.GetAtomWithIdx(j))
-        if len(added_h) < len(xyz_neighbors):
-            raise ValueError(f"Ambiguous H correspondence at SMILES atom {j + 1}")
-        for idx, xyz_idx in zip(added_h, xyz_neighbors, strict=False):
-            conf.SetAtomPosition(idx, xyz.GetAtomPosition(xyz_idx))
-        excess.extend(added_h[len(xyz_neighbors) :])
-    for idx in sorted(excess, reverse=True):
-        mol.RemoveAtom(idx)
-    mol.UpdatePropertyCache(strict=False)
-    for atom in mol.GetAtoms():
-        count = atom.GetNumImplicitHs()
-        if count:
-            subscript = f"<sub>{count}</sub>" if count > 1 else ""
-            atom.SetProp("atomLabel", f"{atom.GetSymbol()}H{subscript}")
-    if mol.GetNumAtoms() != target.GetNumAtoms():
-        raise ValueError("Each displayed atom must have an XYZ position")
-    return mol
-
-
-def viewing_frames(mol, target, angles):
-    coordinates = mol.GetConformer().GetPositions()
-    heavy = [a.GetIdx() for a in target.GetAtoms() if a.GetAtomicNum() != 1]
-    center = target.GetConformer().GetPositions()[heavy].mean(axis=0)
-    x, y, z = (coordinates - center).T
-    yaw, pitch, roll = np.deg2rad(angles)
-    x, z = np.cos(yaw) * x + np.sin(yaw) * z, -np.sin(yaw) * x + np.cos(yaw) * z
-    y, z = np.cos(pitch) * y - np.sin(pitch) * z, np.sin(pitch) * y + np.cos(pitch) * z
-    x, y = np.cos(roll) * x - np.sin(roll) * y, np.sin(roll) * x + np.cos(roll) * y
-    frames = []
-    for phase in np.linspace(0, 2 * np.pi, 24, endpoint=False):
-        angle = np.deg2rad(22) * np.sin(phase)
-        positions = np.column_stack(
-            (
-                x * np.cos(angle) + z * np.sin(angle),
-                y,
-                -x * np.sin(angle) + z * np.cos(angle),
-            )
-        )
-        frames.append(positioned_copy(mol, positions))
-    return frames
-
-
-def positioned_copy(mol, positions):
-    frame = Chem.Mol(mol)
-    for idx, point in enumerate(positions):
-        frame.GetConformer().SetAtomPosition(idx, point)
-    return frame
-
-
-def site_detail(frame, indices, color, labels=None, width=235):
-    # Preserve isolated atoms, including disconnected upstream oxygens.
-    detail = Chem.RWMol(frame)
-    for index, name in (labels or {}).items():
-        atom = detail.GetAtomWithIdx(index)
-        charge = atom.GetFormalCharge()
-        if charge:
-            magnitude = str(abs(charge)) if abs(charge) > 1 else ""
-            sign = "+" if charge > 0 else "-"
-            atom.SetProp("atomLabel", f"{name}<sup>{magnitude}{sign}</sup>")
-        else:
-            atom.SetProp("atomLabel", name)
-    for idx in reversed(range(frame.GetNumAtoms())):
-        if idx not in indices:
-            detail.RemoveAtom(idx)
-    for atom in detail.GetAtoms():
-        atom.SetNoImplicit(True)
-    detail.UpdatePropertyCache(strict=False)
-    return ET.fromstring(
-        MolToDofImage(
-            detail,
-            size=(width, 125),
-            return_image=False,
-            settings=SETTINGS,
-            highlightAtoms=list(range(detail.GetNumAtoms())),
-            highlightBonds=list(range(detail.GetNumBonds())),
-            highlightColor=color,
-            prepareMolsBeforeDrawing=False,
-            clearBackground=False,
-            maxFontSize=19,
-        )
-    )
-
-
-def draw(case, metadata, target):
-    for atom in target.GetAtoms():
-        atom.SetIntProp("xyz_index", atom.GetIdx() + 1)
-    target.UpdatePropertyCache(strict=False)
-    h = Chem.RemoveHsParameters()
-    h.updateExplicitCount = True  # type: ignore[assignment]
-    new = Chem.RemoveHs(target, h, sanitize=False)
-    params = explicit_h_parser(sanitize=False)
-    old = Chem.MolFromSmiles(metadata["original_smiles"], params)
-    old.UpdatePropertyCache(strict=False)
-    old = Chem.RemoveHs(old, h, sanitize=False)
-    for mol in (old, new):
-        Chem.RemoveStereochemistry(mol)
-        mol.UpdatePropertyCache(strict=False)
-    mapping = align(case, old, new)
-    upstream = upstream_on_xyz(old, new, target, mapping)
-    implicit_h = sum(a.GetNumImplicitHs() for a in upstream.GetAtoms())
-    if implicit_h != (15 if case == "ABEVAG" else 0):
-        raise ValueError(f"{case}: unexpected upstream implicit H count {implicit_h}")
-    rows = []
-    atoms: list[set[int]] = [set(), set()]
-    bonds: list[list[int]] = [[], []]
-    wbo = {tuple(sorted(row[:2])): row for row in metadata["wbo_analysis"]["bonds"]}
-    for bond in new.GetBonds():
-        i, j = bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()
-        u, v = mapping[i], mapping[j]
-        pair = sorted(new.GetAtomWithIdx(k).GetSymbol() for k in (i, j))
-        before, after = order(old, u, v), order(new, i, j)
-        if not highlight_site(case, pair, before, after):
+    values = {(min(i, j), max(i, j)): w for i, j, w in run["wbo_pairs"]}
+    for edge in new.GetBonds():
+        i, j = edge.GetBeginAtomIdx(), edge.GetEndAtomIdx()
+        if not (i in mapping and j in mapping):
             continue
-        atoms[0].update([u, v])
-        a, b = sorted(new.GetAtomWithIdx(k).GetIntProp("xyz_index") for k in (i, j))
-        atoms[1].update([a - 1, b - 1])
-        if before:
-            bonds[0].append(old.GetBondBetweenAtoms(u, v).GetIdx())
-        bonds[1].append(target.GetBondBetweenAtoms(a - 1, b - 1).GetIdx())
-        row = wbo[a, b]
-        rows.append(
-            [
-                case,
-                a,
-                b,
-                row[2],
-                int(before),
-                int(after),
-                row[5],
-                row[7],
-            ]
+        atoms = edge.GetBeginAtom(), edge.GetEndAtom()
+        if any(atom.GetAtomicNum() in TM for atom in atoms):
+            continue
+        previous = old.GetBondBetweenAtoms(mapping[i], mapping[j])
+        before = previous.GetBondTypeAsDouble()
+        after = edge.GetBondTypeAsDouble()
+        if before == after or not {before, after} <= {1, 2, 3}:
+            continue
+        a, b = sorted(atom.GetIntProp("xyz_index") for atom in atoms)
+        pair = "-".join(sorted(atom.GetSymbol() for atom in atoms))
+        x, y = (list(map(float, coords[k - 1].split()[1:])) for k in (a, b))
+        data = (
+            row["id"],
+            a,
+            b,
+            pair,
+            int(before),
+            int(after),
+            round(math.dist(x, y), 6),
+            values.get((a, b)),
         )
-    expected_rows = {
-        "ABEVAG": 5,
-        "DEFWIY": 2,
-        "SAZFEF": 3,
-        "JEGLOA": 1,
-        "RAWVAN": 4,
-        "ERULUB": 2,
-        "CUDBOU": 0,
-    }
-    assert len(rows) == expected_rows[case], (case, rows)
-    for i, j in mapping.items():
-        if (
-            new.GetAtomWithIdx(i).GetFormalCharge()
-            != old.GetAtomWithIdx(j).GetFormalCharge()
-        ):
-            atoms[0].add(j)
-            atoms[1].add(new.GetAtomWithIdx(i).GetIntProp("xyz_index") - 1)
-    panels = []
-    details = []
-    for k, mol in enumerate((upstream, target)):
-        color = (0.68, 0.27, 0.07, 1) if k == 0 else (0.015, 0.44, 0.39, 1)
-        frames = viewing_frames(mol, target, EXAMPLES[case][3])
-        if case == "RAWVAN":
-            cl = next(a for a in new.GetAtoms() if a.GetSymbol() == "Cl")
-            site = [cl, *cl.GetNeighbors()]
-            indices = {
-                mapping[a.GetIdx()] if k == 0 else a.GetIntProp("xyz_index") - 1
-                for a in site
-            }
-            details.append(site_detail(frames[0], indices, color))
-        if case in DETAIL_SITES:
-            _, xyz_indices = DETAIL_SITES[case]
-            site_labels = {}
-            for atom in new.GetAtoms():
-                xyz_id = atom.GetIntProp("xyz_index")
-                if xyz_id in xyz_indices:
-                    idx = mapping[atom.GetIdx()] if k == 0 else xyz_id - 1
-                    site_labels[idx] = (
-                        atom.GetSymbol()
-                        if case == "DEFWIY"
-                        else f"{atom.GetSymbol()}{xyz_id}"
-                    )
-            width = 325 if case == "DEFWIY" else 235
-            details.append(
-                site_detail(frames[0], site_labels.keys(), color, site_labels, width)
-            )
-        svg = MolsToDofSvgAnimation(
-            frames,
-            duration=[850] + [110] * (len(frames) - 1),
-            size=(460, 295),
-            return_image=False,
-            settings=SETTINGS,
-            highlightAtomLists=[sorted(atoms[k])] * len(frames),
-            highlightBondLists=[bonds[k]] * len(frames),
-            highlightColor=color,
-            padding=0.05,
-            maxFontSize=17,
-            bondLineWidth=2.2,
-            flagCloseContactsDist=0,
-            clearBackground=False,
-            prepareMolsBeforeDrawing=False,
-        )
-        panels.append(ET.fromstring(svg))
-    return panels, sorted(rows), details
+        yield previous.GetIdx(), edge.GetIdx(), data
 
 
-def draw_examples():
-    cases = read_examples()
-    figures = ROOT / "evidence" / "figures"
-    tables = ROOT / "evidence" / "tables"
-    figures.mkdir(parents=True, exist_ok=True)
-    tables.mkdir(parents=True, exist_ok=True)
-    all_rows = []
-    for case, (title, left, right, _) in EXAMPLES.items():
-        metadata, mol = cases[case]
-        panels, changes, details = draw(case, metadata, mol)
-        all_rows.extend(changes)
-        height = 528 if details else 398
-        canvas = element("svg", width=960, height=height, viewBox=f"0 0 960 {height}")
-        canvas.append(element("rect", width=960, height=height, fill="white"))
-        canvas.append(element("rect", x=0, y=0, width=960, height=40, fill="#eaf0f2"))
-        canvas.append(
-            label(
-                16,
-                27,
-                f"{case}    {title}    ·    Evidence tier {metadata['tier']}",
-                20,
-                "bold",
-            )
-        )
-        for panel, x, name, caption, color in zip(
-            panels,
-            (10, 490),
-            ("Upstream tmQMg", "tmQMg-Corrected"),
-            (left, right),
-            ("#914218", "#007362"),
-            strict=True,
-        ):
-            canvas.append(label(x + 12, 66, name, 18, "bold", color))
-            panel.set("x", str(x))
-            panel.set("y", "70")
-            canvas.append(panel)
-            text = label(x + 230, height - 15, caption, 18, "bold", color)
-            text.set("text-anchor", "middle")
-            canvas.append(text)
-        for x, detail in zip((10, 490), details, strict=False):
-            caption = (
-                DETAIL_SITES[case][0] if case in DETAIL_SITES else "Cl and four O atoms"
-            )
-            canvas.append(label(x + 22, 387, caption, 15))
-            detail.set("x", str(x + (122 if case == "DEFWIY" else 155)))
-            detail.set("y", "360")
-            canvas.append(detail)
+def caption(mol, key):
+    composition = Counter(atom.GetSymbol() for atom in mol.GetAtoms())
+    composition["H"] += sum(atom.GetTotalNumHs() for atom in mol.GetAtoms())
+    charge = Chem.GetFormalCharge(mol)
+    if key == "composition":
+        return formula(composition)
+    if key == "electronic_state":
+        return f"Charge {charge:+d}   ·   {electrons(composition, charge)} electrons"
+    graph, _ = heavy_skeleton(mol)
+    if key == "connectivity":
+        return f"Metal-free fragments {len(Chem.GetMolFrags(graph))}   ·   Heavy-atom bonds {graph.GetNumBonds()}"
+    return f"{sum(atom.GetFormalCharge() != 0 for atom in mol.GetAtoms())} formally charged atoms"
+
+
+def panel(mol, atoms, bonds, color):
+    drawer = rdMolDraw2D.MolDraw2DSVG(500, 315)
+    opts = drawer.drawOptions()
+    opts.prepareMolsBeforeDrawing = False  # type: ignore[assignment]
+    opts.clearBackground = False  # type: ignore[assignment]
+    opts.maxFontSize = 24  # type: ignore[assignment]
+    opts.padding = 0.08  # type: ignore[assignment]
+    opts.setHighlightColour(color)
+    drawer.DrawMolecule(mol, highlightAtoms=atoms, highlightBonds=bonds)
+    drawer.FinishDrawing()
+    return ET.fromstring(drawer.GetDrawingText())
+
+
+def draw_pair(key, record, coords, reference):
+    upstream = Chem.MolFromSmiles(
+        record["original_smiles"], explicit_h_parser(sanitize=False)
+    )
+    for atom in reference.GetAtoms():
+        atom.SetNoImplicit(True)
+        atom.SetIntProp("xyz_index", atom.GetIdx() + 1)
+    old, new = drawing_copy(upstream), drawing_copy(reference)
+    mapping = correspondence(old, new)
+    changes = list(changed_bonds(record, coords, old, new, mapping))
+    # Prefer a change with a measured WBO and the greatest order difference.
+    changes.sort(key=lambda r: (r[2][-1] is None, -abs(r[2][4] - r[2][5]), r[2][1:3]))
+    captions = [caption(mol, key) for mol in (old, new)]
+    bonds: list[list[int]] = [[], []]
+    atoms: list[list[int]] = [[], []]
+    if key == "bond_order" and changes:
+        a, b, data = changes[0]
+        bonds = [[a], [b]]
+        _, i, j, pair, before, after, _, wbo = data
+        symbols = [reference.GetAtomWithIdx(k - 1).GetSymbol() for k in (i, j)]
+        name = f"{symbols[0]}{i}–{symbols[1]}{j}"
+        captions = [f"{pair} bond order {before}", f"{name} bond order {after}"]
+        if wbo is not None:
+            captions[1] += f"   ·   WBO {wbo:.3f}"
+    else:
+        for i, j in mapping.items():
+            x, y = old.GetAtomWithIdx(j), new.GetAtomWithIdx(i)
+            if key in ("composition", "connectivity"):
+                changed = x.GetTotalNumHs() != y.GetTotalNumHs()
+            else:
+                changed = x.GetFormalCharge() != y.GetFormalCharge()
+            if changed:
+                atoms[0].append(j)
+                atoms[1].append(i)
+    canvas = ET.Element(
+        f"{{{SVG}}}svg", width="1040", height="470", viewBox="0 0 1040 470"
+    )
+    ET.SubElement(canvas, "rect", width="1040", height="470", fill="white")
+    ET.SubElement(canvas, "rect", width="1040", height="50", fill="#eaf0f2")
+    ET.SubElement(canvas, "path", d="M520 65V448", stroke="#dce4e6")
+
+    def label(x, y, text, color, size):
+        element = ET.SubElement(canvas, "text", x=str(x), y=str(y), fill=color)
+        element.set("font-family", "DejaVu Sans, Arial, sans-serif")
+        element.set("font-size", str(size))
+        element.set("font-weight", "bold")
+        element.set("text-anchor", "middle")
+        element.text = text
+
+    label(520, 33, f"{record['id']}    ·    {LABELS[key]}", "#17374a", 22)
+    for k, mol in enumerate((old, new)):
+        title, ink, tint = (
+            ("Upstream tmQMg", "#914218", (1.0, 0.80, 0.65)),
+            ("tmQMg-Corrected", "#007362", (0.64, 0.88, 0.83)),
+        )[k]
+        x = 260 + 520 * k
+        label(x, 84, title, ink, 20)
+        drawing = panel(mol, atoms[k], bonds[k], tint)
+        drawing.set("x", str(x - 250))
+        drawing.set("y", "95")
+        canvas.append(drawing)
+        label(x, 442, captions[k], "#17374a", min(17, 740 // len(captions[k])))
+    return canvas, captions, [item[2] for item in changes]
+
+
+def draw_examples(root, manifest, issues):
+    shortlist, selected = candidates(root, manifest, issues)
+    figures = root / "evidence/figures"
+    tables = root / "evidence/tables"
+    figures.mkdir(exist_ok=True, parents=True)
+    chosen = set()
+    index = []
+    bonds = {}
+    for item, changes in render_cases(figures, issues, selected):
+        index.append(item)
+        bonds[item[1]] = changes
+        print(item[0], item[1], item[-1])
+    for key in LABELS:
+        options = sorted(shortlist.get(key, []), key=lambda case: case in chosen)
+        if not options:
+            continue
+        case = options[0]
+        canvas, captions, rows = draw_pair(key, *selected[case])
+        for alternative in options[1:]:
+            if key != "bond_order" or rows:
+                break
+            candidate = draw_pair(key, *selected[alternative])
+            if candidate[2]:
+                case = alternative
+                canvas, captions, rows = candidate
+        chosen.add(case)
+        name = f"example-{key}.svg"
         ET.ElementTree(canvas).write(
-            figures / f"{case.lower()}-3d.svg", encoding="utf-8", xml_declaration=True
+            figures / name, encoding="utf-8", xml_declaration=True
         )
+        index.append((key, case, *captions, name))
+        bonds[case] = rows
+        print(key, case, name)
+    with (tables / "examples.csv").open("w", newline="") as stream:
+        writer = csv.writer(stream, lineterminator="\n")
+        writer.writerow(("category", "id", "upstream", "reference", "figure"))
+        writer.writerows(index)
     with (tables / "example-bonds.csv").open("w", newline="") as stream:
         writer = csv.writer(stream, lineterminator="\n")
         writer.writerow(
-            [
+            (
                 "id",
                 "xyz_i",
                 "xyz_j",
@@ -464,6 +329,19 @@ def draw_examples():
                 "released_order",
                 "distance_A",
                 "gxtb_WBO",
-            ]
+            )
         )
-        writer.writerows(all_rows)
+        for rows in bonds.values():
+            writer.writerows(rows)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=ROOT)
+    root = parser.parse_args().root
+    manifest = json.loads((root / "manifest.json").read_bytes())
+    draw_examples(root, manifest, read_issues(root))
+
+
+if __name__ == "__main__":
+    main()

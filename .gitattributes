@@ -1,4 +1,6 @@
 evidence/inputs/*.xyz -text -diff -merge
 data/*.sdf -text -diff -merge
 evidence/inputs/*.jsonl -text -diff -merge
+evidence/gxtb/*.tar.xz binary
+evidence/gxtb/*.zip binary
 *.csv text eol=lf

@@ -1,23 +1,26 @@
-"""Recompare released upstream SMILES and native reference graphs with MolGR."""
+"""Compare upstream tmQMg SMILES with the released V3000 graphs."""
 
 import argparse
-import base64
 import csv
-import hashlib
 import json
 import multiprocessing as mp
 import sys
-import zlib
 from importlib.metadata import version
+from multiprocessing.connection import Connection, wait
 from pathlib import Path
+from time import monotonic
 
 from molgr.utils.equivalence import evaluate_equivalence
-from rdkit import Chem
+from rdkit import Chem, rdBase
 
-from dataset import ROOT
-from exclusions import csd_rows
-from mapped_smiles import mapped_pair
+from dataset import ROOT, TM
 
+OPTIONS = {
+    "use_chirality": False,
+    "ignore_metal_coordination_bonds": True,
+    "max_resonance": 100000,
+    "comparison_timeout_seconds": 60,
+}
 LABELS = {
     "equivalent": "Equivalent",
     "not_equivalent": "Not equivalent",
@@ -25,93 +28,147 @@ LABELS = {
 }
 
 
-def decode_reference(encoded: str) -> Chem.Mol:
-    binary = zlib.decompress(base64.b64decode(encoded, validate=True))
-    # RDKit accepts its native binary serialization, but the stub declares str.
-    return Chem.Mol(binary)  # type: ignore[call-overload]
+def equivalence_reference(mol):
+    """Translate the SDF singlet convention on a copy for native comparison."""
+    case = mol.GetProp("CASE_ID")
+    ref = Chem.Mol(mol)
+    metals = []
+    for atom in ref.GetAtoms():
+        atom.SetNoImplicit(True)
+        if atom.GetAtomicNum() in TM:
+            metals.append(atom)
+    ref.UpdatePropertyCache(strict=False)
+    if len(metals) != 1 or ref.GetProp("INPUT_MULTIPLICITY") != "1":
+        raise ValueError(f"{case}: expected a single-metal singlet reference")
+    metal = metals[0]
+    sites = []
+    for bond in metal.GetBonds():
+        carbon = bond.GetOtherAtom(metal)
+        if bond.GetBondType() != Chem.BondType.DOUBLE or carbon.GetAtomicNum() != 6:
+            continue
+        if (
+            carbon.GetFormalCharge()
+            or carbon.GetNumRadicalElectrons()
+            or sum(b.GetBondTypeAsDouble() for b in carbon.GetBonds()) != 4
+        ):
+            raise ValueError(f"{case}: invalid M=C carbon")
+        sites.append(carbon.GetIdx() + 1)
+    expected = json.dumps(sorted(sites), separators=(",", ":")) if sites else None
+    actual = ref.GetProp("PAIRED_CARBENES") if ref.HasProp("PAIRED_CARBENES") else None
+    if actual != expected:
+        raise ValueError(f"{case}: PAIRED_CARBENES disagrees with the reference graph")
+    for site in sites:
+        atom = ref.GetAtomWithIdx(site - 1)
+        atom.SetIntProp("MOLGR_UNPAIRED_ELECTRON_COUNT", 0)
+        atom.SetBoolProp("MOLGR_UNRESOLVED_TWO_ELECTRON_CENTER", False)
+    return ref
 
 
-def compare(smiles, encoded, options):
+def compare(smiles, reference, options):
     if not smiles:
-        return "Missing label", "Missing upstream SMILES", ()
+        return "Missing label", "Missing upstream SMILES"
     upstream = Chem.MolFromSmiles(smiles)
     if upstream is None:
-        return "Unreadable label", "RDKit could not parse upstream SMILES", ()
-    reference = decode_reference(encoded)
+        return "Unreadable label", "RDKit could not parse upstream SMILES"
     result = evaluate_equivalence(Chem.AddHs(upstream), reference, **options)
-    return LABELS[result.decision.value], result.reason, result.atom_mapping
+    return LABELS[result.decision.value], result.reason
 
 
 def worker(pipe, options):
-    with pipe:
-        pipe.send("ready")
-        while True:
-            smiles, encoded = pipe.recv()
-            pipe.send(compare(smiles, encoded, options))
+    with pipe, rdBase.BlockLogs():
+        pipe.send(None)  # Imports are outside the per-comparison budget.
+        while (task := pipe.recv()) is not None:
+            smiles, reference = task
+            pipe.send(compare(smiles, Chem.Mol(reference), options))
 
 
-def comparisons(records, policy, *, include_smiles=False):
-    # Native C++ can keep running past a Python alarm. A timed-out worker
-    # is terminated and the following molecule gets a fresh process.
+def comparisons(records, policy, *, jobs=1):
+    """Run at most one comparison per process and emit rows in input order."""
     options = dict(policy)
     timeout = options.pop("comparison_timeout_seconds")
     context = mp.get_context("spawn")
-    process = None
-    pipe = None
+    workers = {}
+    busy: dict[Connection, tuple[int, tuple, float]] = {}
+    done = {}
+    tasks = enumerate(records)
+    next_output = 0
+
+    def start():
+        pipe, remote = context.Pipe()
+        process = context.Process(target=worker, args=(remote, options))
+        process.start()
+        remote.close()
+        workers[pipe] = process
+
+    def stop(pipe):
+        process = workers.pop(pipe)
+        if process.is_alive():
+            process.kill()
+        process.join()
+        pipe.close()
+
     try:
-        for case, published, smiles, encoded in records:
-            if process is None or pipe is None:
-                pipe, remote = context.Pipe()
-                process = context.Process(target=worker, args=(remote, options))
-                process.start()
-                remote.close()
-                pipe.recv()  # Import time is outside the per-comparison budget.
-            pipe.send((smiles, encoded))
-            if pipe.poll(timeout):
-                try:
-                    label, reason, witness = pipe.recv()
-                except EOFError as error:
-                    raise RuntimeError(
-                        f"{case}: MolGR worker exited without a result"
-                    ) from error
-            else:
-                process.kill()
-                process.join()
-                pipe.close()
-                pipe = None
-                process = None
-                label, reason, witness = (
-                    "Inconclusive",
-                    f"Comparison timed out after {timeout} s",
-                    (),
-                )
-            row = (case, published, label, reason)
-            if include_smiles:
-                reference = decode_reference(encoded)
-                try:
-                    row += mapped_pair(smiles, reference, witness)
-                except Exception as error:
-                    raise ValueError(
-                        f"{case}: could not export mapped SMILES"
-                    ) from error
-            yield row
+        for _ in range(jobs):
+            start()
+        while workers:
+            deadline = min((end for _, _, end in busy.values()), default=None)
+            ready = wait(
+                list(workers),
+                timeout=None if deadline is None else max(0, deadline - monotonic()),
+            )
+            for pipe in list(workers):
+                if pipe in ready:
+                    try:
+                        result = pipe.recv()
+                    except EOFError as error:
+                        case = busy[pipe][1][0] if pipe in busy else "startup"
+                        raise RuntimeError(
+                            f"{case}: comparison worker exited"
+                        ) from error
+                    if pipe in busy:
+                        i, record, _ = busy.pop(pipe)
+                        done[i] = (*record[:-2], *result)
+                    task = next(tasks, None)
+                    if task is None:
+                        pipe.send(None)
+                        workers.pop(pipe).join()
+                        pipe.close()
+                        continue
+                    i, record = task
+                    # RDKit's default multiprocessing pickle drops atom properties.
+                    smiles, reference = record[-2:]
+                    pipe.send(
+                        (
+                            smiles,
+                            reference.ToBinary(Chem.PropertyPickleOptions.AtomProps),
+                        )
+                    )
+                    busy[pipe] = i, record, monotonic() + timeout
+                elif pipe in busy and monotonic() >= busy[pipe][2]:
+                    # A native call can outlive a Python alarm. Replace just
+                    # this worker, keeping the other comparisons in flight.
+                    i, record, _ = busy.pop(pipe)
+                    stop(pipe)
+                    reason = f"Comparison timed out after {timeout} s"
+                    row = (*record[:-2], "Inconclusive", reason)
+                    done[i] = row
+                    start()
+            while next_output in done:
+                yield done.pop(next_output)
+                next_output += 1
     finally:
-        if process is not None:
-            if process.is_alive():
-                process.kill()
-            process.join()
-        if pipe is not None:
-            pipe.close()
+        for pipe in list(workers):
+            stop(pipe)
 
 
-def records_for(parts, requested):
-    found = set()
+def records_for(parts, requested, *, root=ROOT):
+    """Prepare explicit-atom references with the recorded carbene pairs."""
     for part in parts:
         if requested and not any(
             part["first"] <= case <= part["last"] for case in requested
         ):
             continue
-        with (ROOT / part["sdf"]).open("rb") as stream:
+        with (root / part["sdf"]).open("rb") as stream:
             for mol in Chem.ForwardSDMolSupplier(
                 stream, sanitize=False, removeHs=False
             ):
@@ -120,114 +177,30 @@ def records_for(parts, requested):
                 case = mol.GetProp("CASE_ID")
                 if requested and case not in requested:
                     continue
-                found.add(case)
-                yield (
-                    case,
-                    mol.GetProp("UPSTREAM_COMPARISON"),
+                smiles = (
                     mol.GetProp("UPSTREAM_SMILES")
                     if mol.HasProp("UPSTREAM_SMILES")
-                    else "",
-                    mol.GetProp("NATIVE_GRAPH_ZLIB_BASE64"),
+                    else ""
                 )
-    if missing := requested - found:
-        raise ValueError(f"No scoring reference for {', '.join(sorted(missing))}")
-
-
-def source_records(parts, requested, csd_csv, tmqmg_csv=None):
-    sources = {row["IDs"]: (line, row) for line, row in csd_rows(csd_csv)}
-    tmqmg_sources = None
-    fields = ("smiles_csd_api", "smiles_csd_api_fixed", "huckel_smiles_CSD_xyz")
-    for part in parts:
-        if requested and not any(
-            part["first"] <= case <= part["last"] for case in requested
-        ):
-            continue
-        references = records_for([part], set())
-        with (ROOT / part["metadata"]).open() as meta:
-            for row in map(json.loads, meta):
-                if not row["benchmark"]:
-                    continue
-                case, _, _, encoded = next(references)
-                if case != row["id"]:
-                    raise ValueError(f"{case}: reference and metadata out of order")
-                if requested and case not in requested:
-                    continue
-                evidence = row.get("source_evidence") or {}
-                ref = evidence.get("matched_source_ref")
-                support_field = (row.get("csd_support") or {}).get("field")
-                legacy_smiles = evidence.get("matched_source_smiles")
-                if not (ref or support_field or legacy_smiles):
-                    continue
-                if ref and evidence["source_table"] == "tmqmg_smiles":
-                    if tmqmg_sources is None:
-                        path = tmqmg_csv or csd_csv.with_name("tmqmg_smiles.csv")
-                        digest = "1db086d9398dd65cf7de44f3fc36d3087b433ef9bafcc3317b081142a2d8423b"
-                        tmqmg_sources = {
-                            r["IDs"]: (i, r)
-                            for i, r in csd_rows(path, expected_sha256=digest)
-                        }
-                    line, source = tmqmg_sources[case]
-                    label = "tmqmg_smiles." + ref["field"]
-                else:
-                    if ref and evidence["source_table"] != "csd_smiles":
-                        raise ValueError(f"{case}: unknown source table")
-                    line, source = sources[case]
-                    label = ""
-                if ref:
-                    smiles = source[ref["field"]]
-                    if (
-                        line != ref["row"]
-                        or hashlib.sha256(smiles.encode()).hexdigest() != ref["sha256"]
-                    ):
-                        raise ValueError(f"{case}: source row or SMILES digest differs")
-                else:
-                    smiles = legacy_smiles or source[support_field]
-                if not label:
-                    label = "|".join(
-                        name for name in fields if source.get(name) == smiles
-                    )
-                yield case, label or "archived source SMILES", smiles, encoded
+                yield case, smiles, equivalence_reference(mol)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("ids", nargs="*", help="CSD IDs (default: all scoring targets)")
-    parser.add_argument(
-        "--csd-csv",
-        type=Path,
-        help="compare documented source SMILES using the pinned CSD CSV",
-    )
-    parser.add_argument(
-        "--tmqmg-csv",
-        type=Path,
-        help="pinned tmqmg_smiles.csv (default: beside --csd-csv)",
-    )
+    parser.add_argument("--root", type=Path, default=ROOT, help="dataset root")
+    parser.add_argument("--jobs", type=int, default=1, help="parallel comparisons")
     args = parser.parse_args()
-    if args.tmqmg_csv and not args.csd_csv:
-        parser.error("--tmqmg-csv requires --csd-csv")
-    manifest = json.loads((ROOT / "manifest.json").read_bytes())
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
+    manifest = json.loads((args.root / "manifest.json").read_bytes())
     requested = {case.upper() for case in args.ids}
     parts = manifest["parts"]
     writer = csv.writer(sys.stdout, lineterminator="\n")
-    if args.csd_csv:
-        records = source_records(parts, requested, args.csd_csv, args.tmqmg_csv)
-        writer.writerow(("id", "source_fields", "recomputed", "reason"))
-    else:
-        records = records_for(parts, requested)
-        writer.writerow(
-            (
-                "id",
-                "published",
-                "recomputed",
-                "reason",
-                "upstream_mapped_smiles",
-                "reference_mapped_smiles",
-            )
-        )
+    records = records_for(parts, requested, root=args.root)
+    writer.writerow(("id", "recomputed", "reason"))
     seen = set()
-    for row in comparisons(
-        records, manifest["benchmark"], include_smiles=not args.csd_csv
-    ):
+    for row in comparisons(records, OPTIONS, jobs=args.jobs):
         writer.writerow(row)
         seen.add(row[0])
     if missing := requested - seen:

@@ -1,0 +1,12 @@
+category,id,upstream,reference,figure
+bond_order,DEFWIY,2 × C–C · C13 and C38 each −3,2 × C≡C · C13 and C38 each −1,defwiy-3d.svg
+connectivity,JEGLOA,One methyl group detached from Se,Both methyl groups bonded to Se,jegloa-3d.svg
+connectivity,RAWVAN,One Cl–O bond · three isolated O²⁻,Four Cl–O bonds · O3⁻ → Ag⁺,rawvan-3d.svg
+electronic_state,ERULUB,Charge +2 · 300 electrons,Charge 0 · 302 electrons,erulub-3d.svg
+composition,ABEVAG,5 × CH₃–CH₂–NH · 30 H in total,"5 × CH₃–C≡N · 15 H, matching XYZ",abevag-3d.svg
+alternating_charges,CUDBOU,"C10⁻, C12⁺, C14⁻, C16⁺",C10=C12–C14=C16 · all four neutral,cudbou-3d.svg
+bond_order,SEVROA,N-Se bond order 1,Se2–N8 bond order 2   ·   WBO 1.080,example-bond_order.svg
+connectivity,XIWZIM,Metal-free fragments 4   ·   Heavy-atom bonds 7,Metal-free fragments 4   ·   Heavy-atom bonds 8,example-connectivity.svg
+electronic_state,RUQROM,Charge +1   ·   241 electrons,Charge +0   ·   242 electrons,example-electronic_state.svg
+composition,BUWQIW,C12 Cr1 H17 O2 P3,C12 Cr1 H15 O2 P3,example-composition.svg
+alternating_charges,FURROZ,11 formally charged atoms,6 formally charged atoms,example-alternating_charges.svg

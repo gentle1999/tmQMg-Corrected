@@ -1,78 +1,85 @@
 # tmQMg-Corrected
 
-tmQMg-Corrected provides one **Lewis molecular graph for each of 72,040 transition-metal complexes** in tmQMg. The V3000 SDF files preserve the upstream XYZ atom order and coordinates and record explicit hydrogens, connectivity, bond orders, formal charges and coordination bonds. [SDF files](data/) · [File index and checksums](manifest.json) · [Release files](evidence/data.md#release-bundle)
+**71,904 transition-metal complexes, each with one reference Lewis structure.** Every structure keeps the atom order, coordinates and net charge of its tmQMg input. The V3000 SDF files include explicit hydrogens, integer covalent bond orders and directed donor-to-metal bonds.
 
-The input comprises 74,547 CSD identifiers from the expanded release of tmQMg by Kneiding and colleagues. Starting from the coordinates, charge and input spin multiplicity, we checked primary reports and same-ID structure records, examined g-xTB Wiberg bond orders (WBOs) on the input geometry, and reviewed the Lewis assignments. Each graph carries its source, rationale and evidence tier. For the 23,278 tier-3 graphs, independent evidence for the complete graph is limited. The release gives one Lewis representation supported by the available evidence. [Upstream data at the pinned revision](https://github.com/uiocompcat/tmQMg/tree/e1dc9887b8f20a217a1db6ca972d726bcbaab45b/data) · [tmQMg paper](https://doi.org/10.1039/D2DD00129B) · [Annotation methods](evidence/methods.md)
+[SDF files](data/) · [Read a record](evidence/data.md#reading-a-record) · [Assignment rules](evidence/methods.md) · [Analysis and examples](evidence/results.md) · [Attribution](sources/DATA-LICENSE.md)
 
-## Boron clusters and problematic inputs in tmQMg
+## Find a record
 
-We excluded 1,543 complexes with a boron cluster or bridging hydrogen involving boron, for which a unique two-centre Lewis description is difficult to justify. Another 770 XYZ files lack atoms relative to the source composition. All missing atoms are hydrogen. We excluded 194 further singlet inputs on electronic-state grounds. These include 173 with published computational assignments of a triplet or quintet. Each exclusion gives the candidate state, evidence and limits of the assignment. The chart counts each ID once by primary reason. The structures on the right show the upstream labels for three excluded inputs. [Exclusions and supporting sources by ID](evidence/tables/excluded-records.csv) · [FOJFOZ source structure](https://github.com/jensengroup/xyz2mol_tm/blob/db2734b084045ef895528c7a3d5040d38da23983/SMILES_csvs/csd_smiles.csv#L91294)
+The [manifest](manifest.json) lists the ID ranges and checksums for 50 parts. The [XYZ and JSONL files](evidence/inputs/) cover all 74,547 inputs. The SDF files contain only retained IDs. Match the JSONL `id` to the SDF `CASE_ID`. Skipping this step can shift every record after an exclusion.
 
-![Disposition of all 74,547 inputs. TIKBIC has a detached boron fragment, FOJFOZ is missing all six hydrogens from its Hg–CH₃ and O–CH₃ groups, and BALFAY has a singlet input despite a reported triplet.](evidence/figures/input-overview.png)
+| Outcome | IDs | Where to look |
+| --- | ---: | --- |
+| Direct | 51,756 | The [SDF](data/) gives the structure. The JSONL record gives the atom mapping, formal charges and aromatic bond assignments. |
+| Inferred | 20,148 | The SDF gives the structure. The [assignment index](evidence/tables/inferred-assignments.csv) explains what required inference and lists the affected sites. |
+| Excluded | 2,643 | The [exclusion index](evidence/tables/excluded-records.csv) gives the reason. These inputs have no reference graph. |
 
-## Upstream annotation issues in the retained subset
+[Read ABATUT with RDKit](evidence/data.md#reading-a-record) to see how a specified Co≡N bond becomes a directed contact. [Inspect BIFWUI](evidence/data.md#inspect-an-inference) to trace a change in connectivity. All stored atom indices start at 1. RDKit indices start at 0.
 
-We compared the upstream SMILES for each retained ID with its reference graph, ignoring metal coordination bonds and stereochemistry and accepting verified ligand resonance equivalence. Of 72,040 complexes, **66,535 were equivalent and 4,901 were inequivalent**. For 360 the comparison was inconclusive, 240 lacked an upstream SMILES, and four SMILES could not be parsed for scoring. [Full comparison results](evidence/tables/equivalence-rescore.csv)
+![51,756 direct assignments, 20,148 inferred assignments and 2,643 exclusions.](evidence/figures/input-overview.png)
 
-![Seven annotation issues by number of retained IDs. Intraligand bond order is the most frequent, with 4,010 cases.](evidence/figures/upstream-issue-distribution.png)
+## How the structures are selected
 
-Each category counts distinct CSD IDs. One complex can contribute to several categories. Each pair below was drawn with rdkit-dof on the same XYZ coordinates, with the upstream annotation on the left and the released graph on the right. [Counting criteria](evidence/results.md#upstream-annotation-issues) · [Issues by ID](evidence/tables/upstream-issue-types.csv) · [Example bond lengths and WBOs](evidence/tables/example-bonds.csv)
+The builder starts from the same-ID Cambridge Structural Database (CSD) API record when available. It keeps specified bonds where compatible with the input atoms, valence and charge. It uses g-xTB Wiberg bond orders (WBOs) to resolve aromatic positions and evaluate local conflicts. The [methods](evidence/methods.md) describe the rules for selecting one Lewis form when several fit the observations.
 
-**Intraligand bond order · DEFWIY**
+Of the 65,639 structures mapped to CSD, 51,756 are direct and 13,883 involve an inference. For the other 6,265 structures, the builder uses XYZ coordinates, net charge and WBOs to infer the entire graph. The [input checks](evidence/methods.md#input-checks) exclude 886 hydrogen-deficient inputs, 1,161 boron cages, 315 boron hydride bridge cases and 281 spin mismatches.
 
-The upstream graph draws both alkynyl C–C bonds as single bonds and gives each Au-bound carbon a charge of −3. Both bonds measure 1.250 Å and have a WBO of 2.64. The original same-ID CSD connection table specifies two C≡C bonds. Restoring both triple bonds preserves the input composition and total charge of −1. [DEFWIY source connection table](https://github.com/jensengroup/xyz2mol_tm/blob/db2734b084045ef895528c7a3d5040d38da23983/SMILES_csvs/csd_smiles.csv#L48402)
+## Analysis of upstream tmQMg labels
 
-![DEFWIY. C13–C14 and C38–C39 are single bonds on the left and triple bonds on the right.](evidence/figures/defwiy-3d.svg)
+Of the 71,904 retained complexes, 71,667 have an upstream SMILES and 237 lack one. The [five direct checks](evidence/results.md#direct-checks) flag [4,842 distinct IDs](evidence/tables/upstream-issue-types.csv). **202 labels conflict with the input charge or electron count**, including all 193 with a composition mismatch. Other flags can reflect the choice of Lewis representation.
 
-**Ligand or counterion connectivity · JEGLOA**
+![Counts for the five direct checks of upstream tmQMg labels.](evidence/figures/upstream-issue-distribution.png)
 
-A missing Se–C bond splits dimethyl selenide into CH₃Se⁻ and a detached CH₃⁻. Restoring the 1.954 Å bond (WBO 0.98) gives neutral CH₃–Se–CH₃.
+## Upstream errors and structural differences
 
-![JEGLOA. A detached methyl group on the left is joined to selenium on the right.](evidence/figures/jegloa-3d.svg)
+Each pair shows the upstream tmQMg label on the **left** and the reference structure on the **right**, using the same XYZ coordinates. [Detailed comparisons](evidence/results.md#six-structure-comparisons) · [Bond lengths and WBOs](evidence/tables/example-bonds.csv)
 
-**Anomalous metal valence · RAWVAN**
+### DEFWIY · Two missing C≡C bonds
 
-The upstream graph labels Ag as +7 and splits perchlorate into a Cl–O fragment of charge −1 and three isolated O²⁻ ions. Restoring the three missing Cl–O bonds gives perchlorate a total charge of −1 and Ag a formal charge of +1.
+The upstream label gives both alkynyl C–C bonds order one and assigns −3 to each Au-bound carbon. Both bonds measure **1.250 Å** and have a g-xTB WBO of **2.641**. The same-ID CSD record specifies two triple bonds. The reference gives each alkynyl donor charge −1 and Au1 charge +1, preserving the total charge of −1.
 
-![RAWVAN. Ag changes from +7 to +1. The insets show perchlorate on the same coordinates.](evidence/figures/rawvan-3d.svg)
+![DEFWIY. Two C–C single bonds on the left become C≡C triple bonds on the right.](evidence/figures/defwiy-3d.svg)
 
-**Charge or electron count inconsistent with the input · ERULUB**
+### JEGLOA · A detached methyl group
 
-The input is neutral. The upstream graph has charge +2 and 300 electrons. Changing two S=O bonds at the same sulfur to S–O⁻ restores the input charge of zero and its count of 302 electrons.
+The upstream label splits dimethyl selenide into CH₃Se⁻ and a separate CH₃⁻. The reference connects both methyl groups to Se and shows both chlorides as Cl⁻→Ru²⁺. The two Se–C distances are **1.954 and 1.960 Å**, with WBOs of **0.979 and 0.986**.
 
-![ERULUB. The two oxygen atoms each carry −1 in the reference graph.](evidence/figures/erulub-3d.svg)
+![JEGLOA. One methyl group is detached on the left. Both are bonded to selenium on the right.](evidence/figures/jegloa-3d.svg)
 
-**Atomic composition inconsistent with XYZ · ABEVAG**
+### RAWVAN · Three disconnected oxygen atoms
 
-XYZ contains 15 H atoms. Expanding the upstream SMILES gives 30. Each of five acetonitrile ligands is drawn as CH₃–CH₂–NH, adding three implicit hydrogens per ligand. The reference restores CH₃–C≡N, placing all 15 hydrogens on the five methyl groups.
+The upstream label gives Cl only one O neighbor and leaves three isolated O²⁻ ions. The CSD record connects all four oxygens to Cl. The selected Lewis structure keeps those four connections, with Cl–O distances of **1.501–1.536 Å**. O3⁻ donates to Ag⁺. The missing Cl–O connections explain the connectivity flag.
 
-![ABEVAG. The upstream graph has 30 H atoms. The reference and XYZ each contain 15.](evidence/figures/abevag-3d.svg)
+![RAWVAN. Three isolated oxygen ions on the left are connected to Cl on the right. The inset shows all four oxygen sites.](evidence/figures/rawvan-3d.svg)
 
-**Incorrect zero-valent metal · SAZFEF**
+### ERULUB · Two electrons missing from the upstream count
 
-The upstream graph draws both donor ends as C=S and assigns Ni a formal charge of zero. The same-ID structure supports C–S⁻ at both ends and a central C=C bond. The ligand then carries −2, giving Ni a formal charge of +2 in the neutral complex.
+The input is neutral and has **302 electrons**. The upstream label has charge **+2** and gives **300 electrons**. In the reference, three methyl carbons and S2 each carry −1 and donate to Pt⁴⁺. Both S=O bonds remain double. The charges sum to zero.
 
-![SAZFEF. The neutral dithioketone and Ni(0) become a dianionic dithiolene and Ni(+2).](evidence/figures/sazfef-3d.svg)
+![ERULUB. The upstream charge is +2 and the reference charge is zero. Both graphs show two S=O bonds.](evidence/figures/erulub-3d.svg)
 
-**Alternating charges in a conjugated system · CUDBOU**
+### ABEVAG · Fifteen extra hydrogens
 
-In the six-membered ring enlarged below, the upstream charges along C10, C12, C14 and C16 are −1, +1, −1 and +1. The same-ID record supports alternating single and double bonds with all four carbons neutral.
+The upstream SMILES expands to **30 H atoms**. The XYZ and CSD formula each contain **15**. Writing each of five acetonitrile ligands as CH₃–CH₂–NH adds three H atoms per ligand. The reference restores five C≡N bonds.
 
-![CUDBOU. Four consecutive charged ring atoms on the left are neutral on the right.](evidence/figures/cudbou-3d.svg)
+![ABEVAG. The five upstream ligands imply 30 hydrogen atoms. Five CH₃–C≡N ligands account for the 15 present in XYZ.](evidence/figures/abevag-3d.svg)
 
-## Validation and reproduction
+### CUDBOU · Alternating charges on four adjacent ring carbons
 
-The release checks cover all 74,547 inputs. The repository provides the extracted results of 72,628 g-xTB single points, including all reported atom-pair WBOs. The companion archive contains the 72,628 original run logs, indexed by CSD ID and calculation cohort with a SHA-256 digest for each log. We used the released XYZ and WBO data to recheck 3,926,608 nonmetal covalent bonds. Independent g-xTB runs for the seven illustrated complexes reproduced their WBO files byte for byte. [Log archive details](evidence/data.md#original-g-xtb-logs) · [Verification results](evidence/data.md#verification)
+The upstream graph assigns **−1, +1, −1, +1** to C10, C12, C14 and C16. All four carbons are neutral in the selected aromatic assignment, which places the double bonds at C10=C12 and C14=C16.
 
-From the repository root, the first command validates the data and recalculates the bond evidence. The second redraws the two overview plots and the seven graph pairs.
+![CUDBOU. The inset compares four charged carbons with the neutral C10=C12–C14=C16 segment at the same sites.](evidence/figures/cudbou-3d.svg)
+
+## Verification and reuse
+
+From the repository root, run the standard-library validator with Python 3.10 or later.
 
 ```bash
 python3 scripts/validate.py
-uv run --locked python scripts/figures.py
 ```
 
-To rescore the seven examples, run `uv run --locked --extra scoring python scripts/rescore.py DEFWIY JEGLOA RAWVAN ERULUB ABEVAG SAZFEF CUDBOU`. Omit the IDs to rescore the full release. [Data format, evidence checks and packaging](evidence/data.md)
+The first line should report 74,547 inputs, 71,904 retained and 2,643 excluded. The [reproduction guide](evidence/data.md#verify-and-reconstruct) covers source verification, rebuilding and analysis. The repository includes [all 72,774 g-xTB logs](evidence/data.md#g-xtb-logs). You can [build the SDF and log archives](evidence/data.md#packaging) from the checkout with Python alone.
 
-## Data license
+The optional [graph equivalence check](evidence/results.md#optional-graph-equivalence-check) compares upstream SMILES with the finished SDF. Structure assignment, the five direct checks and example selection run independently of this comparison.
 
-The new Lewis annotations are licensed under **CC BY 4.0**. Credit tmQMg-Corrected, link the license, identify the version used, indicate any changes, and cite tmQMg. The upstream GitHub repository supplies an MIT license. The NIRD archive of tmQMg graph data specifies CC BY 4.0. [Attribution and license texts](sources/DATA-LICENSE.md) · [Upstream archive](https://doi.org/10.11582/2025.5if4m3y3)
+The new Lewis annotations use CC BY 4.0. See the [source notices and citation](sources/DATA-LICENSE.md) for attribution and the terms of the underlying data.

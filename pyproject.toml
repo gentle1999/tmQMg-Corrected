@@ -1,18 +1,18 @@
 [project]
 name = "tmqmg-corrected"
-version = "2026.11.23"
-description = "Curated Lewis molecular graphs and supporting evidence for the tmQMg dataset"
+version = "2026.12.12"
+description = "Lewis structures for tmQMg complexes from CSD API records, XYZ coordinates and g-xTB Wiberg bond orders"
 requires-python = ">=3.10,<3.13"
 dependencies = [
     "matplotlib==3.10.9",
-    "networkx==3.4.2",
     "numpy==1.26.4",
     "rdkit==2026.3.1",
     "rdkit-dof==0.2.1",
+    "scipy==1.15.3",
 ]
 
 [project.optional-dependencies]
-scoring = ["molgr==0.1.10"]
+scoring = ["molgr==0.1.12"]
 
 [tool.uv]
 package = false
@@ -27,7 +27,6 @@ checks = [
     "mypy==2.1.0",
     "pyright==1.1.408",
     "ruff==0.15.2",
-    "types-networkx",
 ]
 
 [tool.mypy]

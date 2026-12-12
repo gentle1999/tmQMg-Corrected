@@ -1,17 +1,18 @@
-"""Build the SDF-only release from verified shards and include attribution."""
+"""Build the SDF archive or all release assets from a single checkout."""
 
 import argparse
 import gzip
 import hashlib
 import io
 import json
-import shutil
 import subprocess
 import tarfile
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 from dataset import ROOT
+from package_gxtb_logs import write_bundle as write_logs
+from raw import file_digest, require
 
 NOTICES = (
     "sources/DATA-LICENSE.md",
@@ -27,8 +28,7 @@ def add(archive, path, content):
     archive.addfile(entry, io.BytesIO(content))
 
 
-def build_sdf(manifest):
-    output = ROOT / "dist/tmqmg-corrected.tar.gz"
+def build_sdf(manifest, output):
     output.parent.mkdir(exist_ok=True)
     with NamedTemporaryFile(dir=output.parent, delete=False) as tmp:
         temporary = Path(tmp.name)
@@ -56,68 +56,76 @@ def build_sdf(manifest):
         temporary.replace(output)
     finally:
         temporary.unlink(missing_ok=True)
-    print(f"{output} ({manifest['targets']:,} graphs)")
-    return output
 
 
-def digest(path):
-    sha = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            sha.update(chunk)
-    return sha.hexdigest()
-
-
-def build_bundle(manifest, sdf):
-    version = manifest["version"]
-    stem = f"tmqmg-corrected-{version}"
-    tag = f"v{version}"
+def tagged_commit(manifest, tag):
+    """Ensure a checkout and its source snapshot contain the same inputs."""
     git = ["git", "-C", str(ROOT)]
     commit = subprocess.check_output(
         [*git, "rev-parse", f"refs/tags/{tag}^{{commit}}"], text=True
     ).strip()
+    head = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+    require(head == commit, f"HEAD must match {tag}")
     subprocess.run([*git, "diff", "--quiet", commit, "--"], check=True)
-    log_version = manifest.get("gxtb_log_version", version)
-    log_dir = sdf.parent / f"tmqmg-corrected-gxtb-logs-{log_version}"
-    target = sdf.parent / stem
-    with TemporaryDirectory(dir=sdf.parent) as tmp:
+    tracked = subprocess.check_output(
+        [*git, "ls-tree", "-r", "-z", "--name-only", commit], text=True
+    ).split("\0")
+    needed = {"manifest.json", "README.md", *NOTICES, *manifest["sha256"]}
+    missing = needed.difference(tracked)
+    require(not missing, f"Files missing from {tag}: {sorted(missing)}")
+    return commit
+
+
+def build_bundle(manifest):
+    version = manifest["version"]
+    stem = f"tmqmg-corrected-{version}"
+    tag = f"v{version}"
+    commit = tagged_commit(manifest, tag)
+    target = ROOT / "dist" / stem
+    target.parent.mkdir(exist_ok=True)
+    with TemporaryDirectory(dir=target.parent) as tmp:
         bundle = Path(tmp) / stem
         bundle.mkdir()
         snapshot = bundle / f"{stem}-snapshot.tar.gz"
         subprocess.run(
             [
-                *git,
+                "git",
+                "-C",
+                str(ROOT),
                 "archive",
                 "--format=tar.gz",
                 f"--prefix={stem}/",
                 "-o",
                 str(snapshot),
-                tag,
+                commit,
             ],
             check=True,
         )
         structure_file = bundle / f"{stem}-sdf.tar.gz"
-        shutil.copyfile(sdf, structure_file)
-        for name, expected in manifest["gxtb_log_files_sha256"].items():
-            path = bundle / name
-            shutil.copyfile(log_dir / name, path)
-            if digest(path) != expected:
-                raise ValueError(f"Changed release file: {name}")
-        log_name = log_dir.name
+        build_sdf(manifest, structure_file)
+        logs, index = write_logs(ROOT, bundle, manifest)
         (bundle / "README.md").write_text(
-            f"# tmQMg-Corrected {version}\n\nGit tag `{tag}`, commit `{commit}`.\n\n"
-            f"- [Lewis graphs in SDF]({structure_file.name})\n"
-            f"- [Dataset, evidence and reproduction scripts]({snapshot.name})\n"
-            f"- [Original g-xTB logs]({log_name}.zip)\n"
-            f"- [Log index]({log_name}-index.csv)\n\n"
-            "Run `sha256sum -c SHA256SUMS` in this directory to verify the files.\n"
+            "# tmQMg-Corrected\n\n"
+            f"- [Reference structures]({structure_file.name}) include "
+            f"{manifest['targets']:,} V3000 records with explicit hydrogens.\n"
+            f"- [Repository snapshot]({snapshot.name}) includes the data, documentation, "
+            "calculation archives and reproduction scripts.\n"
+            f"- [g-xTB log archive]({logs.name}) contains all {manifest['gxtb_runs']:,} "
+            f"calculation logs. Find each log by ID and cohort in the [index]({index.name}).\n\n"
+            "Run `sha256sum -c SHA256SUMS` in the download directory to verify the files.\n"
+            "After extracting the snapshot, run `python3 scripts/validate.py` at its root.\n\n"
+            f"Git tag `{tag}`, commit `{commit}`.\n"
         )
-        sums = "".join(f"{digest(p)}  {p.name}\n" for p in sorted(bundle.iterdir()))
+        sums = "".join(
+            f"{file_digest(p)}  {p.name}\n" for p in sorted(bundle.iterdir())
+        )
         (bundle / "SHA256SUMS").write_text(sums)
         if target.exists():
             if {p.name for p in target.iterdir()} != {
                 p.name for p in bundle.iterdir()
-            } or any(digest(target / p.name) != digest(p) for p in bundle.iterdir()):
+            } or any(
+                file_digest(target / p.name) != file_digest(p) for p in bundle.iterdir()
+            ):
                 raise ValueError(f"Existing version bundle differs: {target}")
         else:
             bundle.rename(target)
@@ -133,9 +141,12 @@ def main():
     )
     manifest = json.loads((ROOT / "manifest.json").read_bytes())
     args = parser.parse_args()
-    sdf = build_sdf(manifest)
     if args.bundle:
-        build_bundle(manifest, sdf)
+        build_bundle(manifest)
+    else:
+        output = ROOT / "dist/tmqmg-corrected.tar.gz"
+        build_sdf(manifest, output)
+        print(f"{output} ({manifest['targets']:,} graphs)")
 
 
 if __name__ == "__main__":

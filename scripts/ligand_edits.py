@@ -1,4 +1,4 @@
-"""Compare the metal-free ligand graphs of all recomputed nonmatching complexes."""
+"""Compare metal-free ligand graphs in upstream SMILES and selected Lewis structures."""
 
 from collections import Counter, defaultdict
 
@@ -223,9 +223,8 @@ def classify(old, new):
         )
 
     if inventory(old) != inventory(new):
-        raise ValueError(
-            "Ligand connectivity comparison requires conserved heavy atoms"
-        )
+        # A composition mismatch is still reportable without a ligand mapping.
+        return None
     left, left_centers, old_forms = profiles(old)
     right, right_centers, new_forms = profiles(new)
     matched = []

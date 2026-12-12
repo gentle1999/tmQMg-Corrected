@@ -1,21 +1,20 @@
-"""Audit upstream labels against input constraints and supported reference differences."""
+"""Check upstream tmQMg labels directly against the inputs and selected Lewis graphs."""
 
+import argparse
 import csv
 import json
+import os
 from collections import Counter
-from functools import lru_cache
+from concurrent.futures import ProcessPoolExecutor
+from functools import lru_cache, partial
 from itertools import combinations
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import NamedTuple
 
-from molgr.fallback.utils.consts import (
-    METAL_VALENCE_AVAILABLE_MINOR,
-    METAL_VALENCE_AVAILABLE_PRIOR,
-)
 from rdkit import Chem
 
-from dataset import ROOT, TABLES, TM, explicit_h_parser
+from dataset import ROOT, TM, explicit_h_parser
 from ligand_edits import classify, heavy_skeleton
 
 PARAMS = explicit_h_parser(sanitize=False)
@@ -42,11 +41,10 @@ class MetalState(NamedTuple):
     parent_h: int
     terminal_neutral_h: int
     terminal_hydride: int
-    adjusted_state: int
 
 
 def metal_state(atom):
-    """Reassign neutral terminal M–H to H− while preserving the pair charge."""
+    """Read the formal charge and the hydrogen counts as written."""
     charge = atom.GetFormalCharge()
     parent_h = atom.GetTotalNumHs(includeNeighbors=False)
     terminal = Counter(
@@ -56,75 +54,23 @@ def metal_state(atom):
     )
     if terminal.keys() - {0, -1}:
         raise ValueError(f"Unsupported terminal H charge on {atom.GetSymbol()}")
-    return MetalState(
-        charge, parent_h, terminal[0], terminal[-1], charge + parent_h + terminal[0]
-    )
+    return MetalState(charge, parent_h, terminal[0], terminal[-1])
 
 
-def has_only_donor_bonds(metal):
-    return metal.GetDegree() > 0 and all(
-        bond.GetBondType() == Chem.BondType.DATIVE
-        and bond.GetEndAtomIdx() == metal.GetIdx()
-        for bond in metal.GetBonds()
-    )
-
-
-def zero_valence_evidence(record, old, new, before, after):
-    # Covalent M–ligand bonds can give a neutral formal charge even for an
-    # oxidized metal. Compare ionic ligand assignments in the dative convention.
-    if not (
-        before.formal_charge == before.adjusted_state == 0
-        and after.formal_charge == after.adjusted_state != 0
-    ):
-        return ""
-    source = record["graph_source"]
-    if record["tier"] not in (1, 2) or source not in (
-        "Primary report",
-        "Original CSD connection table for the same ID",
-        "Matches the revised CSD connectivity for the same ID",
-    ):
-        return ""
-    if not all(has_only_donor_bonds(metal) for metal in (old, new)):
-        return ""
-    charge = record["charge"]
-    if any(
-        Chem.GetFormalCharge(metal.GetOwningMol()) != charge for metal in (old, new)
-    ):
-        return ""
-    return (
-        f"{old.GetSymbol()} 0 → {after.adjusted_state:+d}, input charge {charge:+d}, "
-        f"nonmetal charge sum {charge:+d} → {charge - after.formal_charge:+d}, "
-        f"{source} (tier {record['tier']})"
-    )
-
-
-def audit_metal_pair(record, upstream, reference, writer):
+def audit_metal_pair(case, upstream, reference):
+    """Record direct differences separately from the annotation checks."""
     centers = [
         [a for a in mol.GetAtoms() if a.GetAtomicNum() in TM]
         for mol in (upstream, reference)
     ]
     if any(len(atoms) != 1 for atoms in centers):
-        return "", ""
+        return None
     (old,), (new,) = centers
-    element = old.GetSymbol()
-    if element != new.GetSymbol():
-        return "", ""
-    allowed = set(METAL_VALENCE_AVAILABLE_PRIOR[element]) | set(
-        METAL_VALENCE_AVAILABLE_MINOR[element]
-    )
-    allowed_text = "|".join(map(str, sorted(allowed)))
+    if old.GetSymbol() != new.GetSymbol():
+        return None
     before, after = metal_state(old), metal_state(new)
-    hit = before.adjusted_state not in allowed and after.adjusted_state in allowed
-    zero = zero_valence_evidence(record, old, new, before, after)
-    writer.writerow(
-        (record["id"], element, allowed_text, *before, *after, int(hit), zero)
-    )
-    abnormal = (
-        f"{element} {before.adjusted_state}/{after.adjusted_state} (MolGR: {allowed_text})"
-        if hit
-        else ""
-    )
-    return abnormal, zero
+    delta = after.formal_charge - before.formal_charge
+    return (case, old.GetSymbol(), *before, *after, delta)
 
 
 def label_constraints(mol, record, xyz_atoms):
@@ -222,6 +168,19 @@ def charge_and_h(form):
     return Chem.GetFormalCharge(mol), sum(a.GetTotalNumHs() for a in mol.GetAtoms())
 
 
+@lru_cache(maxsize=8192)
+def hydrogen_sites(form):
+    """Canonical heavy-atom skeleton with the written H count on each site."""
+    mol = fragment(form)
+    graph, indices = heavy_skeleton(mol)
+    for atom, idx in zip(graph.GetAtoms(), indices, strict=True):
+        atom.SetNumExplicitHs(
+            mol.GetAtomWithIdx(idx).GetTotalNumHs(includeNeighbors=True)
+        )
+    graph.UpdatePropertyCache(strict=False)
+    return Chem.MolToSmiles(graph, allHsExplicit=True)
+
+
 def add_ligand_issue_types(row, edit):
     connections = set()
     if edit["unmatched_skeletons"]:
@@ -229,7 +188,13 @@ def add_ligand_issue_types(row, edit):
     bonds = set()
     for group in edit["matched_skeletons"]:
         kinds = {change["kind"] for change in group["changes"]}
-        if "attached_H" in kinds and not row["composition"]:
+        # Symmetry ranks can differ between atom orderings of the same graph.
+        if (
+            "attached_H" in kinds
+            and not row["composition"]
+            and Counter(map(hydrogen_sites, group["upstream_forms"]))
+            != Counter(map(hydrogen_sites, group["sdf_forms"]))
+        ):
             connections.add("hydrogen_site")
         if kinds & {"bond_order", "ring_order"}:
             old, new = (
@@ -252,25 +217,92 @@ ISSUE_TYPES: tuple[str, ...] = (
     "connectivity",
     "bond_order",
     "alternating_charges",
-    "metal_charge",
-    "zero_valence",
+)
+COVERAGE = (
+    "retained",
+    "pairs",
+    "missing",
+    "unreadable",
+    "different_ligand_inventory",
+    "flagged",
+    "ligand_edits",
+    "metal_pairs",
 )
 
 
-def write_issues(output):
-    manifest = json.loads((ROOT / "manifest.json").read_bytes())
-    with (TABLES / "equivalence-rescore.csv").open() as stream:
-        wanted = {
-            r["id"]
-            for r in csv.DictReader(stream)
-            if r["recomputed"] == "Not equivalent"
-        }
-    classified = []
+def analyze_part(part, root=ROOT):
+    coverage: Counter[str] = Counter()
+    issues, edits, metals = [], [], []
+    with (
+        (root / part["metadata"]).open() as meta,
+        (root / part["xyz"]).open() as xyz,
+        (root / part["sdf"]).open("rb") as sdf,
+    ):
+        references = iter(
+            Chem.ForwardSDMolSupplier(sdf, sanitize=False, removeHs=False)
+        )
+        for line, (fields, atoms) in zip(meta, xyz_records(xyz), strict=True):
+            record = json.loads(line)
+            case = record["id"]
+            if (case, record["charge"], record["multiplicity"]) != (
+                fields["id"],
+                int(fields["charge"]),
+                int(fields["multiplicity"]),
+            ):
+                raise ValueError(f"Misaligned XYZ for {case}")
+            if record["benchmark"] != (record["status"] == "retained"):
+                raise ValueError(f"{case}: status and benchmark disagree")
+            if not record["benchmark"]:
+                continue
+            coverage["retained"] += 1
+            reference = next(references, None)
+            if reference is None or reference.GetProp("CASE_ID") != case:
+                raise ValueError(f"Missing or misaligned SDF for {case}")
+            if not record["original_smiles"]:
+                coverage["missing"] += 1
+                continue
+            upstream = Chem.MolFromSmiles(record["original_smiles"], PARAMS)
+            if upstream is None:
+                coverage["unreadable"] += 1
+                continue
+            coverage["pairs"] += 1
+            upstream.UpdatePropertyCache(strict=False)
+            # The retained SDF already contains every atom from XYZ.
+            for atom in reference.GetAtoms():
+                atom.SetNoImplicit(True)
+            reference.UpdatePropertyCache(strict=False)
+            state, composition = label_constraints(upstream, record, atoms)
+            row = {"electronic_state": state, "composition": composition}
+            metal = audit_metal_pair(case, upstream, reference)
+            if metal is not None:
+                metals.append(metal)
+            edit = classify(upstream, reference)
+            if edit is None:
+                coverage["different_ligand_inventory"] += 1
+            else:
+                row["alternating_charges"] = alternating_charge_hits(edit)
+                add_ligand_issue_types(row, edit)
+                if (
+                    row["alternating_charges"]
+                    or row.get("connectivity")
+                    or row.get("bond_order")
+                ):
+                    edits.append({"id": case, **edit})
+            if any(row.values()):
+                issues.append({"id": case, **row})
+        if next(references, False) is not False:
+            raise ValueError(f"Extra SDF record in {part['sdf']}")
+    return coverage, issues, edits, metals
+
+
+def write_issues(output, root=ROOT, jobs=8):
+    manifest = json.loads((root / "manifest.json").read_bytes())
     coverage: Counter[str] = Counter()
     with (
         (output / "metal-valence-audit.csv").open("w", newline="") as audit,
         (output / "upstream-issue-types.csv").open("w", newline="") as types,
         (output / "ligand-edits.jsonl").open("w") as edits,
+        ProcessPoolExecutor(max_workers=jobs) as pool,
     ):
         writer = csv.writer(audit, lineterminator="\n")
         type_writer = csv.DictWriter(types, ("id", *ISSUE_TYPES), lineterminator="\n")
@@ -280,78 +312,48 @@ def write_issues(output):
             for side in ("upstream", "reference")
             for field in MetalState._fields
         ]
-        writer.writerow(
-            ("id", "metal", "allowed_states", *state_columns, "hit", "zero_valence")
-        )
-        for part in manifest["parts"]:
-            with (
-                (ROOT / part["metadata"]).open() as meta,
-                (ROOT / part["xyz"]).open() as xyz,
-                (ROOT / part["sdf"]).open("rb") as sdf,
-            ):
-                references = iter(
-                    Chem.ForwardSDMolSupplier(sdf, sanitize=False, removeHs=False)
+        writer.writerow(("id", "metal", *state_columns, "formal_charge_delta"))
+        # Check every available pair. The ordered map preserves manifest order.
+        analyze = partial(analyze_part, root=root)
+        for counts, rows, details, metals in pool.map(analyze, manifest["parts"]):
+            coverage.update(counts)
+            coverage["flagged"] += len(rows)
+            coverage["ligand_edits"] += len(details)
+            coverage["metal_pairs"] += len(metals)
+            type_writer.writerows(rows)
+            writer.writerows(metals)
+            for edit in details:
+                print(
+                    json.dumps(edit, ensure_ascii=False, separators=(",", ":")),
+                    file=edits,
                 )
-                for line, (fields, atoms) in zip(meta, xyz_records(xyz), strict=True):
-                    record = json.loads(line)
-                    case = record["id"]
-                    assert (case, record["charge"], record["multiplicity"]) == (
-                        fields["id"],
-                        int(fields["charge"]),
-                        int(fields["multiplicity"]),
-                    )
-                    reference = next(references) if record["benchmark"] else None
-                    if record["benchmark"] and (
-                        reference is None or reference.GetProp("CASE_ID") != case
-                    ):
-                        raise ValueError(f"Missing or misaligned SDF for {case}")
-                    if not record["original_smiles"]:
-                        coverage["missing"] += 1
-                        continue
-                    old = Chem.MolFromSmiles(record["original_smiles"], PARAMS)
-                    if old is None:
-                        coverage["unreadable"] += 1
-                        continue
-                    coverage["readable"] += 1
-                    old.UpdatePropertyCache(strict=False)
-                    state, composition = label_constraints(old, record, atoms)
-                    row = {"electronic_state": state, "composition": composition}
-                    if reference is not None:
-                        reference.UpdatePropertyCache(strict=False)
-                        row["metal_charge"], row["zero_valence"] = audit_metal_pair(
-                            record, old, reference, writer
-                        )
-                    if case in wanted:
-                        if reference is None:
-                            raise ValueError(
-                                f"Missing reference for nonmatching case {case}"
-                            )
-                        edit = {"id": case, **classify(old, reference)}
-                        classified.append(case)
-                        print(
-                            json.dumps(edit, ensure_ascii=False, separators=(",", ":")),
-                            file=edits,
-                        )
-                        row["alternating_charges"] = alternating_charge_hits(edit)
-                        add_ligand_issue_types(row, edit)
-                    if any(row.values()):
-                        type_writer.writerow({"id": case, **row})
-                if next(references, False) is not False:
-                    raise ValueError(f"Extra SDF record in {part['sdf']}")
-
-    if classified != sorted(wanted):
-        raise ValueError(
-            "Expected one ordered ligand comparison for every nonmatching case"
-        )
-    print(dict(coverage))
+    if coverage["retained"] != manifest["targets"]:
+        raise ValueError("Retained count differs from the manifest")
+    if coverage["retained"] != sum(
+        coverage[k] for k in ("pairs", "missing", "unreadable")
+    ):
+        raise ValueError("Comparison counts do not partition the retained IDs")
+    with (output / "upstream-coverage.csv").open("w", newline="") as stream:
+        writer = csv.writer(stream, lineterminator="\n")
+        writer.writerow(("metric", "count"))
+        writer.writerows((key, coverage[key]) for key in COVERAGE)
+    print({k: coverage[k] for k in COVERAGE})
 
 
 def main():
-    with TemporaryDirectory(dir=TABLES) as directory:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=ROOT)
+    parser.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 1))
+    args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
+    tables = args.root / "evidence/tables"
+    tables.mkdir(exist_ok=True, parents=True)
+    with TemporaryDirectory(dir=tables) as directory:
         output = Path(directory)
-        write_issues(output)
+        write_issues(output, args.root, args.jobs)
         for table in output.iterdir():
-            table.replace(TABLES / table.name)
+            table.replace(tables / table.name)
 
 
 if __name__ == "__main__":

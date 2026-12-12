@@ -7,7 +7,6 @@ if TYPE_CHECKING:
     from rdkit import Chem
 
 ROOT = Path(__file__).resolve().parents[1]
-TABLES = ROOT / "evidence" / "tables"
 TM = set(range(21, 31)) | set(range(39, 49)) | set(range(72, 81)) | {57, 71}
 
 
@@ -19,3 +18,6 @@ def explicit_h_parser(*, sanitize: bool) -> "Chem.SmilesParserParams":
     params.removeHs = False  # type: ignore[assignment]
     params.sanitize = sanitize  # type: ignore[assignment]
     return params
+
+
+CSD_SHA256 = "f9b5916ff14520a05e4c549f2140d6ae42cd92d6fc712037cf100c8eccdef991"
